@@ -20,10 +20,15 @@ FROM alpine:3.24
 
 WORKDIR /app
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata \
+    && adduser -D -u 10001 appuser
 
 COPY --from=builder /app/server /app/server
 COPY --from=builder /app/migrations /app/migrations
+
+RUN chown -R 10001:10001 /app
+
+USER 10001:10001
 
 EXPOSE 8080
 
