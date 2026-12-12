@@ -20,6 +20,8 @@ import (
 	"webhooklens/internal/worker"
 )
 
+const maxManagementBodyBytes = 1 << 20 // 1 MB cap for JSON auth/management endpoints
+
 type RouterDependencies struct {
 	Store       store.Store
 	Cache       cache.Cache
@@ -45,7 +47,10 @@ func NewRouter(deps RouterDependencies) http.Handler {
 
 	// Base middlewares applied to all routes (no global request timeout so SSE streams stay open)
 	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.RealIP)
+	if deps.Config.TrustProxy {
+		r.Use(chimiddleware.RealIP)
+	}
+	r.Use(middleware.SecurityHeadersMiddleware)
 	r.Use(observability.TraceMiddleware)
 	r.Use(observability.RequestLoggingMiddleware(logger, metrics))
 	r.Use(chimiddleware.Recoverer)
@@ -83,11 +88,15 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	// Real-time SSE Stream Route (exempt from 60s request timeout middleware)
 	r.Get("/api/endpoints/{endpoint_id}/stream", streamHandler.Stream)
 
-	// Prometheus metrics & OpenAPI / Swagger UI endpoints
-	r.Get("/metrics", metrics.Handler())
-	r.Get("/openapi.yaml", docs.SpecHandler)
-	r.Get("/swagger", docs.SwaggerUIHandler)
-	r.Get("/swagger/", docs.SwaggerUIHandler)
+	// Prometheus metrics endpoint (optionally protected by METRICS_TOKEN)
+	r.With(middleware.OptionalBearerAuthMiddleware(deps.Config.MetricsToken)).Get("/metrics", metrics.Handler())
+
+	// OpenAPI & Swagger UI (enabled in dev by default, gated via ENABLE_SWAGGER in production)
+	if deps.Config.EnableSwagger {
+		r.Get("/openapi.yaml", docs.SpecHandler)
+		r.Get("/swagger", docs.SwaggerUIHandler)
+		r.Get("/swagger/", docs.SwaggerUIHandler)
+	}
 
 	// Standard request/response routes with 60s timeout protection
 	r.Group(func(standard chi.Router) {
@@ -125,10 +134,13 @@ func NewRouter(deps RouterDependencies) http.Handler {
 		// Webhook Ingestion Route - handles any HTTP method (POST, GET, PUT, etc.)
 		standard.HandleFunc("/w/{endpoint_id}", ingestionHandler.Ingest)
 
-		// API Routes
+		// API Routes (1 MB body size cap on all JSON auth & management routes)
 		standard.Route("/api", func(api chi.Router) {
-			// Public Auth Routes
+			api.Use(middleware.MaxBodySizeMiddleware(maxManagementBodyBytes))
+
+			// Public Auth Routes with per-IP rate limiting
 			api.Route("/auth", func(auth chi.Router) {
+				auth.Use(middleware.IPRateLimitMiddleware(deps.Cache, deps.Config.AuthRateLimitRPM, deps.Config.TrustProxy))
 				auth.Post("/register", authHandler.Register)
 				auth.Get("/verify-email", authHandler.VerifyEmail)
 				auth.Post("/resend-verification", authHandler.ResendVerification)

@@ -159,6 +159,20 @@ func (s *deliveryStore) ClaimDueDeliveries(ctx context.Context, batchSize int) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Reclaim stale leases from workers that crashed while processing
+	reclaimQuery := `
+		UPDATE webhook_deliveries
+		SET status = CASE WHEN attempt_count >= max_attempts THEN 'dead_letter' ELSE 'retrying' END,
+		    next_attempt_at = NOW(),
+		    last_error = COALESCE(last_error, 'worker lease expired'),
+		    updated_at = NOW()
+		WHERE status = 'processing'
+		  AND updated_at < NOW() - INTERVAL '5 minutes';
+	`
+	if _, err := tx.ExecContext(ctx, reclaimQuery); err != nil {
+		return nil, err
+	}
+
 	query := `
 		WITH due AS (
 			SELECT id

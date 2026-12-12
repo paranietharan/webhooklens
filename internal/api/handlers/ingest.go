@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"webhooklens/internal/api/middleware"
 	"webhooklens/internal/cache"
 	"webhooklens/internal/config"
 	"webhooklens/internal/models"
@@ -159,7 +159,7 @@ func (h *IngestionHandler) Ingest(w http.ResponseWriter, r *http.Request) {
 	// Capture metadata
 	headersJSON, _ := json.Marshal(extractHeaders(r.Header, h.cfg.SensitiveHeaders))
 	queryParamsJSON, _ := json.Marshal(extractQueryParams(r.URL.Query()))
-	clientIP := getClientIP(r)
+	clientIP := middleware.ExtractClientIP(r, h.cfg.TrustProxy)
 	logID := uuid.New()
 	traceID := observability.TraceIDFromContext(r.Context())
 
@@ -281,19 +281,4 @@ func extractQueryParams(values map[string][]string) map[string]any {
 		}
 	}
 	return result
-}
-
-func getClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	if xrip := r.Header.Get("X-Real-IP"); xrip != "" {
-		return strings.TrimSpace(xrip)
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }

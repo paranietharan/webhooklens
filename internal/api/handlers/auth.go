@@ -5,8 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -18,6 +19,18 @@ import (
 	"webhooklens/internal/models"
 	"webhooklens/internal/store"
 )
+
+const (
+	minPasswordLength = 8
+	maxPasswordBytes  = 72 // bcrypt hard limit
+)
+
+// dummyPasswordHash is used during Login when an email does not exist so response
+// timing matches an existing user and prevents account enumeration timing oracles.
+var dummyPasswordHash = func() []byte {
+	h, _ := bcrypt.GenerateFromPassword([]byte("webhooklens-dummy-timing-guard-password"), bcrypt.DefaultCost)
+	return h
+}()
 
 type AuthHandler struct {
 	store  store.Store
@@ -59,6 +72,26 @@ type registerResponse struct {
 	User    *models.User `json:"user"`
 }
 
+func validateEmail(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("valid email is required")
+	}
+	parsed, err := mail.ParseAddress(trimmed)
+	if err != nil || parsed.Address == "" || parsed.Address != trimmed {
+		return "", errors.New("valid email is required")
+	}
+	return strings.ToLower(parsed.Address), nil
+}
+
+func generateHexToken(numBytes int) (string, error) {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -68,22 +101,28 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 	req.FirstName = strings.TrimSpace(req.FirstName)
 	req.LastName = strings.TrimSpace(req.LastName)
-	req.Email = strings.TrimSpace(req.Email)
 
-	if req.FirstName == "" {
-		respondError(w, http.StatusBadRequest, "first name is required")
+	if req.FirstName == "" || strings.ContainsAny(req.FirstName, "\r\n") {
+		respondError(w, http.StatusBadRequest, "valid first name is required")
 		return
 	}
-	if req.LastName == "" {
-		respondError(w, http.StatusBadRequest, "last name is required")
+	if req.LastName == "" || strings.ContainsAny(req.LastName, "\r\n") {
+		respondError(w, http.StatusBadRequest, "valid last name is required")
 		return
 	}
-	if req.Email == "" || !strings.Contains(req.Email, "@") {
-		respondError(w, http.StatusBadRequest, "valid email is required")
+
+	cleanEmail, err := validateEmail(req.Email)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(req.Password) < 8 {
+
+	if len(req.Password) < minPasswordLength {
 		respondError(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	if len([]byte(req.Password)) > maxPasswordBytes {
+		respondError(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
 
@@ -97,7 +136,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		ID:           uuid.New(),
 		FirstName:    req.FirstName,
 		LastName:     req.LastName,
-		Email:        req.Email,
+		Email:        cleanEmail,
 		PasswordHash: string(hash),
 		IsVerified:   false,
 		CreatedAt:    time.Now().UTC(),
@@ -112,10 +151,11 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate 32-byte secure token for email verification
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	verificationToken := hex.EncodeToString(tokenBytes)
+	verificationToken, err := generateHexToken(32)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to generate verification token")
+		return
+	}
 
 	ev := &models.EmailVerification{
 		ID:        uuid.New(),
@@ -130,12 +170,11 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Send verification email via Mailpit (non-blocking)
-	go func() {
-		if err := h.mailer.SendVerificationEmail(user.Email, user.FirstName, verificationToken); err != nil {
-			log.Printf("[auth] failed to send verification email to %s: %v", user.Email, err)
+	go func(email, firstName, tok string) {
+		if err := h.mailer.SendVerificationEmail(email, firstName, tok); err != nil {
+			slog.Error("verification_email_send_failed", "email", email, "error", err)
 		}
-	}()
+	}(user.Email, user.FirstName, verificationToken)
 
 	respondJSON(w, http.StatusCreated, registerResponse{
 		Message: "User registered successfully. A verification link has been sent to your email.",
@@ -193,37 +232,34 @@ func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request) {
+	const genericMsg = "If an unverified account with this email exists, a new verification link has been sent."
+
 	var req resendVerificationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	req.Email = strings.TrimSpace(req.Email)
-	if req.Email == "" {
-		respondError(w, http.StatusBadRequest, "email is required")
-		return
-	}
-
-	user, err := h.store.Users().GetByEmail(r.Context(), req.Email)
+	cleanEmail, err := validateEmail(req.Email)
 	if err != nil {
-		// Generic success response to prevent email enumeration
-		respondJSON(w, http.StatusOK, map[string]string{
-			"message": "If an unverified account with this email exists, a new verification link has been sent.",
-		})
+		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if user.IsVerified {
-		respondError(w, http.StatusBadRequest, "email is already verified")
+	user, err := h.store.Users().GetByEmail(r.Context(), cleanEmail)
+	if err != nil || user.IsVerified {
+		// Return identical response for unknown and already-verified emails to prevent enumeration
+		respondJSON(w, http.StatusOK, map[string]string{"message": genericMsg})
 		return
 	}
 
 	_ = h.store.Users().DeleteEmailVerificationsByUserID(r.Context(), user.ID)
 
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	verificationToken := hex.EncodeToString(tokenBytes)
+	verificationToken, err := generateHexToken(32)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to generate verification token")
+		return
+	}
 
 	ev := &models.EmailVerification{
 		ID:        uuid.New(),
@@ -238,15 +274,13 @@ func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	go func() {
-		if err := h.mailer.SendVerificationEmail(user.Email, user.FirstName, verificationToken); err != nil {
-			log.Printf("[auth] failed to send verification email to %s: %v", user.Email, err)
+	go func(email, firstName, tok string) {
+		if err := h.mailer.SendVerificationEmail(email, firstName, tok); err != nil {
+			slog.Error("verification_email_send_failed", "email", email, "error", err)
 		}
-	}()
+	}(user.Email, user.FirstName, verificationToken)
 
-	respondJSON(w, http.StatusOK, map[string]string{
-		"message": "If an unverified account with this email exists, a new verification link has been sent.",
-	})
+	respondJSON(w, http.StatusOK, map[string]string{"message": genericMsg})
 }
 
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
@@ -256,15 +290,21 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req.Email = strings.TrimSpace(req.Email)
-	if req.Email == "" || req.Password == "" {
+	cleanEmail, err := validateEmail(req.Email)
+	if err != nil || req.Password == "" {
 		respondError(w, http.StatusBadRequest, "email and password are required")
 		return
 	}
+	if len([]byte(req.Password)) > maxPasswordBytes {
+		respondError(w, http.StatusUnauthorized, "invalid email or password")
+		return
+	}
 
-	user, err := h.store.Users().GetByEmail(r.Context(), req.Email)
+	user, err := h.store.Users().GetByEmail(r.Context(), cleanEmail)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			// Run dummy bcrypt comparison to eliminate user-existence timing oracle
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
 			respondError(w, http.StatusUnauthorized, "invalid email or password")
 			return
 		}
@@ -296,7 +336,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.GetUserID(r.Context())
-	if !ok {
+	if !ok || userID == uuid.Nil {
 		respondError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}

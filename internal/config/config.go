@@ -21,6 +21,10 @@ type Config struct {
 	LogFormat             string
 	SensitiveHeaders      []string
 	CORSAllowedOrigins    []string
+	TrustProxy            bool
+	EnableSwagger         bool
+	MetricsToken          string
+	AuthRateLimitRPM      int
 	Port                  string
 	DatabaseURL           string
 	RedisURL              string
@@ -48,11 +52,18 @@ func (c *Config) IsDevelopment() bool {
 }
 
 func Load() (*Config, error) {
+	appEnv := getEnv("APP_ENV", "development")
+	isDev := strings.EqualFold(appEnv, "development") || strings.EqualFold(appEnv, "dev") || strings.EqualFold(appEnv, "test")
+
 	cfg := &Config{
-		AppEnv:                getEnv("APP_ENV", "development"),
+		AppEnv:                appEnv,
 		LogFormat:             getEnv("LOG_FORMAT", "json"),
 		SensitiveHeaders:      parseCSV(os.Getenv("REDACT_HEADERS")),
 		CORSAllowedOrigins:    parseCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000")),
+		TrustProxy:            getBoolEnv("TRUST_PROXY", false),
+		EnableSwagger:         getBoolEnv("ENABLE_SWAGGER", isDev),
+		MetricsToken:          strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
+		AuthRateLimitRPM:      getIntEnv("AUTH_RATE_LIMIT_RPM", 20),
 		Port:                  getEnv("PORT", "8080"),
 		DatabaseURL:           getEnv("DATABASE_URL", "postgres://webhooklens:webhooklens_secret@localhost:5432/webhooklens?sslmode=disable"),
 		RedisURL:              getEnv("REDIS_URL", "redis://localhost:6379/0"),
@@ -161,4 +172,13 @@ func getDurationEnv(key string, defaultVal int) time.Duration {
 		}
 	}
 	return time.Duration(defaultVal)
+}
+
+func getBoolEnv(key string, defaultVal bool) bool {
+	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+		if b, err := strconv.ParseBool(val); err == nil {
+			return b
+		}
+	}
+	return defaultVal
 }

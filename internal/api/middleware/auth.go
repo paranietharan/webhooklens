@@ -2,14 +2,19 @@ package middleware
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"math"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"webhooklens/internal/cache"
 )
 
 type contextKey string
@@ -17,6 +22,7 @@ type contextKey string
 const (
 	UserContextKey  contextKey = "user_id"
 	EmailContextKey contextKey = "user_email"
+	jwtIssuer                  = "webhooklens"
 )
 
 type JWTClaims struct {
@@ -32,7 +38,7 @@ func GenerateToken(userID uuid.UUID, email string, secret string, expiration tim
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiration)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			Issuer:    "webhooklens",
+			Issuer:    jwtIssuer,
 		},
 	}
 
@@ -41,18 +47,24 @@ func GenerateToken(userID uuid.UUID, email string, secret string, expiration tim
 }
 
 func ValidateToken(tokenStr string, secret string) (*JWTClaims, error) {
-	token, err := jwt.ParseWithClaims(tokenStr, &JWTClaims{}, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("unexpected signing method")
-		}
-		return []byte(secret), nil
-	})
+	token, err := jwt.ParseWithClaims(
+		tokenStr,
+		&JWTClaims{},
+		func(t *jwt.Token) (any, error) {
+			if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+				return nil, errors.New("unexpected signing method")
+			}
+			return []byte(secret), nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(jwtIssuer),
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	claims, ok := token.Claims.(*JWTClaims)
-	if !ok || !token.Valid {
+	if !ok || !token.Valid || claims.UserID == uuid.Nil {
 		return nil, errors.New("invalid token")
 	}
 
@@ -85,6 +97,97 @@ func AuthMiddleware(secret string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// SecurityHeadersMiddleware attaches standard defensive HTTP security headers.
+func SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// MaxBodySizeMiddleware caps request body size on JSON management/auth endpoints to prevent OOM DoS.
+func MaxBodySizeMiddleware(maxBytes int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// OptionalBearerAuthMiddleware enforces Bearer token authentication only when token is non-empty.
+func OptionalBearerAuthMiddleware(expectedToken string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if expectedToken == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			parts := strings.SplitN(r.Header.Get("Authorization"), " ", 2)
+			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") ||
+				subtle.ConstantTimeCompare([]byte(parts[1]), []byte(expectedToken)) != 1 {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// IPRateLimitMiddleware enforces a Redis sliding-window rate limit per client IP.
+func IPRateLimitMiddleware(c cache.Cache, limitRPM int, trustProxy bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c == nil || limitRPM <= 0 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			clientIP := ExtractClientIP(r, trustProxy)
+			rl, err := c.AllowRateLimit(r.Context(), "auth-ip:"+clientIP, limitRPM, time.Minute)
+			if err == nil && rl != nil {
+				w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rl.Limit))
+				w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(rl.Remaining))
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(rl.ResetAt.Unix(), 10))
+				if !rl.Allowed {
+					retryAfter := int(math.Ceil(time.Until(rl.ResetAt).Seconds()))
+					if retryAfter < 1 {
+						retryAfter = 1
+					}
+					w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+					writeJSONError(w, http.StatusTooManyRequests, "too many requests, please try again later")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// ExtractClientIP returns the client IP address. Forwarded headers are only trusted
+// when trustProxy is explicitly enabled (behind a trusted reverse proxy/load balancer).
+func ExtractClientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if ip := strings.TrimSpace(parts[0]); ip != "" {
+				return ip
+			}
+		}
+		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+			return xrip
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func GetUserID(ctx context.Context) (uuid.UUID, bool) {

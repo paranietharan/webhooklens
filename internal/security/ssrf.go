@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -121,16 +122,11 @@ func ValidateTargetURL(ctx context.Context, rawURL string) error {
 	return nil
 }
 
-// NewSafeHTTPClient creates an http.Client whose dialer inspects the resolved
-// socket address right before connect() (mitigating DNS rebinding) and validates
-// every redirect target against SSRF rules.
-func NewSafeHTTPClient(timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
+var sharedSafeTransport = newSafeTransport()
 
+func newSafeTransport() *http.Transport {
 	dialer := &net.Dialer{
-		Timeout:   minDuration(timeout, 5*time.Second),
+		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control: func(network, address string, c syscall.RawConn) error {
 			host, _, err := net.SplitHostPort(address)
@@ -145,18 +141,27 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 		},
 	}
 
-	transport := &http.Transport{
+	return &http.Transport{
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+}
+
+// NewSafeHTTPClient creates an http.Client sharing a single SSRF-hardened http.Transport
+// (avoiding per-request connection pool leaks) and validating every redirect target.
+func NewSafeHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
 
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: sharedSafeTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -166,9 +171,38 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
+// CopyCapturedHeaders copies non-hop-by-hop, non-redacted headers from a captured
+// webhook's JSON header map onto an outbound HTTP request.
+func CopyCapturedHeaders(dst http.Header, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
 	}
-	return b
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return
+	}
+	skip := map[string]bool{
+		"host":              true,
+		"content-length":    true,
+		"connection":        true,
+		"transfer-encoding": true,
+		"accept-encoding":   true,
+	}
+	for k, v := range parsed {
+		if skip[strings.ToLower(k)] {
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			if val != "[REDACTED]" {
+				dst.Set(k, val)
+			}
+		case []any:
+			for _, item := range val {
+				if s, ok := item.(string); ok && s != "[REDACTED]" {
+					dst.Add(k, s)
+				}
+			}
+		}
+	}
 }

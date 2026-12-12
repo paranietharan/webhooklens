@@ -208,32 +208,7 @@ func executeReplay(ctx context.Context, logEntry *models.WebhookLog, targetURL s
 	}
 
 	// Copy safe captured headers
-	if len(logEntry.Headers) > 0 {
-		var parsed map[string]any
-		if err := json.Unmarshal(logEntry.Headers, &parsed); err == nil {
-			skip := map[string]bool{
-				"host": true, "content-length": true, "connection": true,
-				"transfer-encoding": true, "accept-encoding": true,
-			}
-			for k, v := range parsed {
-				if skip[strings.ToLower(k)] {
-					continue
-				}
-				switch val := v.(type) {
-				case string:
-					if val != "[REDACTED]" {
-						req.Header.Set(k, val)
-					}
-				case []any:
-					for _, item := range val {
-						if s, ok := item.(string); ok && s != "[REDACTED]" {
-							req.Header.Add(k, s)
-						}
-					}
-				}
-			}
-		}
-	}
+	security.CopyCapturedHeaders(req.Header, logEntry.Headers)
 
 	for k, v := range customHeaders {
 		if strings.TrimSpace(k) != "" {

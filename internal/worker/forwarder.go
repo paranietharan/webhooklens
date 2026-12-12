@@ -217,7 +217,7 @@ func (f *Forwarder) sendRequest(ctx context.Context, item *models.DueDelivery, t
 	}
 
 	// Copy safe original headers
-	copyCapturedHeaders(req.Header, item.Log.Headers)
+	security.CopyCapturedHeaders(req.Header, item.Log.Headers)
 
 	// Apply custom target headers (override if present)
 	if len(item.CustomHeaders) > 0 {
@@ -254,40 +254,6 @@ func (f *Forwarder) sendRequest(ctx context.Context, item *models.DueDelivery, t
 		return &code, &snippet, fmt.Errorf("downstream returned HTTP %d", code)
 	}
 	return &code, &snippet, nil
-}
-
-func copyCapturedHeaders(dst http.Header, raw json.RawMessage) {
-	if len(raw) == 0 {
-		return
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return
-	}
-	skip := map[string]bool{
-		"host":              true,
-		"content-length":    true,
-		"connection":        true,
-		"transfer-encoding": true,
-		"accept-encoding":   true,
-	}
-	for k, v := range parsed {
-		if skip[strings.ToLower(k)] {
-			continue
-		}
-		switch val := v.(type) {
-		case string:
-			if val != "[REDACTED]" {
-				dst.Set(k, val)
-			}
-		case []any:
-			for _, item := range val {
-				if s, ok := item.(string); ok && s != "[REDACTED]" {
-					dst.Add(k, s)
-				}
-			}
-		}
-	}
 }
 
 // computeBackoffWithJitter computes exponential backoff (5s, 10s, 20s, 40s, ...)

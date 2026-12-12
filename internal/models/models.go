@@ -52,13 +52,24 @@ type Endpoint struct {
 	IsActive                  bool      `json:"is_active"`
 	SignatureProvider         string    `json:"signature_provider"`
 	SignatureHeader           string    `json:"signature_header,omitempty"`
-	SignatureSecret           *string   `json:"signature_secret,omitempty"`
+	SignatureSecret           *string   `json:"-"`
 	SignatureToleranceSeconds int       `json:"signature_tolerance_seconds"`
 	IdempotencyHeader         string    `json:"idempotency_header,omitempty"`
 	IdempotencyTTLSeconds     int       `json:"idempotency_ttl_seconds"`
 	RateLimitRPM              int       `json:"rate_limit_rpm"`
 	RetentionDays             int       `json:"retention_days"`
 	CreatedAt                 time.Time `json:"created_at"`
+}
+
+func (e Endpoint) MarshalJSON() ([]byte, error) {
+	type Alias Endpoint
+	return json.Marshal(&struct {
+		Alias
+		HasSignatureSecret bool `json:"has_signature_secret"`
+	}{
+		Alias:              Alias(e),
+		HasSignatureSecret: e.SignatureSecret != nil && *e.SignatureSecret != "",
+	})
 }
 
 type EndpointConfig struct {
