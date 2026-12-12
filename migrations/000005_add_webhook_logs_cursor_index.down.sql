@@ -1,1 +1,0 @@
-DROP INDEX IF EXISTS idx_webhook_logs_endpoint_received_id;
