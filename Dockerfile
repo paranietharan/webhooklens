@@ -14,7 +14,8 @@ ARG TARGETOS
 ARG TARGETARCH
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/server ./cmd/server \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/migrate ./cmd/migration
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/migrate ./cmd/migration \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/seed ./cmd/seed
 
 # Run stage
 FROM alpine:3.24
@@ -26,6 +27,7 @@ RUN apk add --no-cache ca-certificates tzdata wget \
 
 COPY --from=builder /app/server /app/server
 COPY --from=builder /app/migrate /app/migrate
+COPY --from=builder /app/seed /app/seed
 COPY --from=builder /app/migrations /app/migrations
 
 RUN chown -R 10001:10001 /app

@@ -1,32 +1,18 @@
-.PHONY: dev build test lint migrate-up migrate-down migrate-status docker-up docker-down loadtest
+.PHONY: up-seed up down down-clean
 
-dev:
-	go run ./cmd/server
+# Run Docker Compose up (PostgreSQL, Redis, Mailpit, migrations, API) and seed the database
+up-seed:
+	docker compose up -d --build
+	docker compose exec api /app/seed
 
-build:
-	CGO_ENABLED=0 go build -ldflags="-w -s" -o bin/webhooklens ./cmd/server
+# Run Docker Compose up without database seed
+up:
+	docker compose up -d --build
 
-test:
-	go test -race -cover ./...
-
-lint:
-	go vet ./...
-	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run; else echo "golangci-lint not installed, skipping"; fi
-
-migrate-up:
-	go run ./cmd/migration up
-
-migrate-down:
-	go run ./cmd/migration down
-
-migrate-status:
-	go run ./cmd/migration status
-
-docker-up:
-	docker compose up -d
-
-docker-down:
+# Stop and remove containers
+down:
 	docker compose down
 
-loadtest:
-	k6 run scripts/loadtest.js
+# Stop containers and remove volumes
+down-clean:
+	docker compose down -v
