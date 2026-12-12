@@ -1,0 +1,6 @@
+apiVersion: v2
+name: webhooklens
+description: Helm chart for deploying WebHookLens API on Kubernetes (e.g. AWS EKS)
+type: application
+version: 0.1.0
+appVersion: "2.0.0"

@@ -23,3 +23,6 @@
 .idea/
 .vscode/
 *.swp
+
+# Local AI / agent tooling
+skills/

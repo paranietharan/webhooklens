@@ -2,54 +2,55 @@ package worker
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
 	"webhooklens/internal/cache"
 	"webhooklens/internal/models"
-	"webhooklens/internal/store"
+	"webhooklens/internal/observability"
 )
 
-type IngestionJob struct {
-	Stored chan<- error
-	Log    *models.WebhookLog
-	Event  *models.WebhookEvent
+type PublishJob struct {
+	EndpointID string
+	Event      *models.WebhookEvent
 }
 
+// Pool asynchronously broadcasts captured webhook events to Redis Pub/Sub
+// so live SSE fan-out never blocks HTTP 202 ingestion responses.
 type Pool struct {
-	store       store.Store
 	cache       cache.Cache
-	jobQueue    chan *IngestionJob
+	logger      *slog.Logger
+	metrics     *observability.Metrics
+	jobQueue    chan *PublishJob
 	workerCount int
 	wg          sync.WaitGroup
-	ctx         context.Context
-	cancel      context.CancelFunc
 	stopped     bool
 	mu          sync.Mutex
 }
 
-func NewPool(store store.Store, cache cache.Cache, workerCount, bufferSize int) *Pool {
-	ctx, cancel := context.WithCancel(context.Background())
+func NewPool(cache cache.Cache, workerCount, bufferSize int, logger *slog.Logger, metrics *observability.Metrics) *Pool {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Pool{
-		store:       store,
 		cache:       cache,
-		jobQueue:    make(chan *IngestionJob, bufferSize),
+		logger:      logger,
+		metrics:     metrics,
+		jobQueue:    make(chan *PublishJob, bufferSize),
 		workerCount: workerCount,
-		ctx:         ctx,
-		cancel:      cancel,
 	}
 }
 
 func (p *Pool) Start() {
 	for i := 0; i < p.workerCount; i++ {
 		p.wg.Add(1)
-		go p.worker(i)
+		go p.worker()
 	}
-	log.Printf("[worker] started ingestion worker pool with %d workers", p.workerCount)
+	p.logger.Info("publish_worker_pool_started", "workers", p.workerCount, "buffer_size", cap(p.jobQueue))
 }
 
-func (p *Pool) Enqueue(job *IngestionJob) bool {
+func (p *Pool) Enqueue(job *PublishJob) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped {
@@ -58,37 +59,32 @@ func (p *Pool) Enqueue(job *IngestionJob) bool {
 
 	select {
 	case p.jobQueue <- job:
+		if p.metrics != nil {
+			p.metrics.SetQueueDepth(int64(len(p.jobQueue)))
+		}
 		return true
 	default:
-		// Queue buffer is full, cannot drop silently
-		log.Printf("[worker] warning: worker queue is full, dropping or backpressuring job for endpoint %s", job.Log.EndpointID)
+		p.logger.Warn("publish_queue_full", "endpoint_id", job.EndpointID)
 		return false
 	}
 }
 
-func (p *Pool) worker(id int) {
+func (p *Pool) worker() {
 	defer p.wg.Done()
 
 	for job := range p.jobQueue {
-		p.processJob(job)
-	}
-}
-
-func (p *Pool) processJob(job *IngestionJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Insert webhook log into PostgreSQL
-	err := p.store.WebhookLogs().Create(ctx, job.Log)
-	job.Stored <- err
-	if err != nil {
-		log.Printf("[worker] error saving webhook log %s to postgres: %v", job.Log.ID, err)
-		return
-	}
-
-	// Publish to Redis Pub/Sub on channel endpoint:{endpoint_id}
-	if err := p.cache.PublishWebhookEvent(ctx, job.Log.EndpointID, job.Event); err != nil {
-		log.Printf("[worker] error publishing webhook event %s to redis pubsub: %v", job.Log.ID, err)
+		if p.metrics != nil {
+			p.metrics.SetQueueDepth(int64(len(p.jobQueue)))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := p.cache.PublishWebhookEvent(ctx, job.EndpointID, job.Event); err != nil {
+			p.logger.Error("redis_pubsub_publish_failed",
+				"endpoint_id", job.EndpointID,
+				"log_id", job.Event.ID,
+				"error", err,
+			)
+		}
+		cancel()
 	}
 }
 
@@ -110,12 +106,10 @@ func (p *Pool) Stop(ctx context.Context) error {
 
 	select {
 	case <-done:
-		p.cancel()
-		log.Println("[worker] all ingestion workers drained and stopped cleanly")
+		p.logger.Info("publish_worker_pool_stopped")
 		return nil
 	case <-ctx.Done():
-		p.cancel()
-		log.Println("[worker] shutdown timed out waiting for workers to drain")
+		p.logger.Warn("publish_worker_pool_drain_timeout")
 		return ctx.Err()
 	}
 }

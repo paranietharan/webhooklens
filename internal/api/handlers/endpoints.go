@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,6 +18,7 @@ import (
 	"webhooklens/internal/cache"
 	"webhooklens/internal/config"
 	"webhooklens/internal/models"
+	"webhooklens/internal/security"
 	"webhooklens/internal/store"
 )
 
@@ -42,13 +45,29 @@ func GenerateSecureToken() (string, error) {
 }
 
 type createEndpointRequest struct {
-	Name        string `json:"name"`
-	RequireAuth bool   `json:"require_auth"`
+	Name                      string  `json:"name"`
+	RequireAuth               bool    `json:"require_auth"`
+	SignatureProvider         string  `json:"signature_provider"`
+	SignatureHeader           string  `json:"signature_header"`
+	SignatureSecret           *string `json:"signature_secret"`
+	SignatureToleranceSeconds int     `json:"signature_tolerance_seconds"`
+	IdempotencyHeader         string  `json:"idempotency_header"`
+	IdempotencyTTLSeconds     int     `json:"idempotency_ttl_seconds"`
+	RateLimitRPM              int     `json:"rate_limit_rpm"`
+	RetentionDays             int     `json:"retention_days"`
 }
 
 type updateEndpointRequest struct {
-	Name     *string `json:"name"`
-	IsActive *bool   `json:"is_active"`
+	Name                      *string `json:"name"`
+	IsActive                  *bool   `json:"is_active"`
+	SignatureProvider         *string `json:"signature_provider"`
+	SignatureHeader           *string `json:"signature_header"`
+	SignatureSecret           *string `json:"signature_secret"`
+	SignatureToleranceSeconds *int    `json:"signature_tolerance_seconds"`
+	IdempotencyHeader         *string `json:"idempotency_header"`
+	IdempotencyTTLSeconds     *int    `json:"idempotency_ttl_seconds"`
+	RateLimitRPM              *int    `json:"rate_limit_rpm"`
+	RetentionDays             *int    `json:"retention_days"`
 }
 
 type toggleAuthRequest struct {
@@ -76,6 +95,10 @@ func (h *EndpointHandler) Create(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "name is required")
 		return
 	}
+	if !security.IsValidSignatureProvider(req.SignatureProvider) {
+		respondError(w, http.StatusBadRequest, "unsupported signature_provider (use none, custom, github, stripe, or shopify)")
+		return
+	}
 
 	id, err := gonanoid.New(21)
 	if err != nil {
@@ -93,14 +116,45 @@ func (h *EndpointHandler) Create(w http.ResponseWriter, r *http.Request) {
 		authToken = &token
 	}
 
+	sigProvider := strings.ToLower(strings.TrimSpace(req.SignatureProvider))
+	if sigProvider == "" {
+		sigProvider = models.SignatureProviderNone
+	}
+	sigTolerance := req.SignatureToleranceSeconds
+	if sigTolerance <= 0 {
+		sigTolerance = 300
+	}
+	idempTTL := req.IdempotencyTTLSeconds
+	if idempTTL <= 0 {
+		idempTTL = 86400
+	}
+	rateLimit := req.RateLimitRPM
+	if rateLimit <= 0 {
+		rateLimit = h.cfg.DefaultRateLimitRPM
+	}
+	retentionDays := req.RetentionDays
+	if retentionDays <= 0 {
+		retentionDays = 30
+	} else if retentionDays > 365 {
+		retentionDays = 365
+	}
+
 	endpoint := &models.Endpoint{
-		ID:          id,
-		UserID:      userID,
-		Name:        req.Name,
-		RequireAuth: req.RequireAuth,
-		AuthToken:   authToken,
-		IsActive:    true,
-		CreatedAt:   time.Now().UTC(),
+		ID:                        id,
+		UserID:                    userID,
+		Name:                      req.Name,
+		RequireAuth:               req.RequireAuth,
+		AuthToken:                 authToken,
+		IsActive:                  true,
+		SignatureProvider:         sigProvider,
+		SignatureHeader:           strings.TrimSpace(req.SignatureHeader),
+		SignatureSecret:           req.SignatureSecret,
+		SignatureToleranceSeconds: sigTolerance,
+		IdempotencyHeader:         strings.TrimSpace(req.IdempotencyHeader),
+		IdempotencyTTLSeconds:     idempTTL,
+		RateLimitRPM:              rateLimit,
+		RetentionDays:             retentionDays,
+		CreatedAt:                 time.Now().UTC(),
 	}
 
 	if err := h.store.Endpoints().Create(r.Context(), endpoint); err != nil {
@@ -197,6 +251,58 @@ func (h *EndpointHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.IsActive != nil {
 		endpoint.IsActive = *req.IsActive
+	}
+	if req.SignatureProvider != nil {
+		if !security.IsValidSignatureProvider(*req.SignatureProvider) {
+			respondError(w, http.StatusBadRequest, "unsupported signature_provider (use none, custom, github, stripe, or shopify)")
+			return
+		}
+		p := strings.ToLower(strings.TrimSpace(*req.SignatureProvider))
+		if p == "" {
+			p = models.SignatureProviderNone
+		}
+		endpoint.SignatureProvider = p
+	}
+	if req.SignatureHeader != nil {
+		endpoint.SignatureHeader = strings.TrimSpace(*req.SignatureHeader)
+	}
+	if req.SignatureSecret != nil {
+		if *req.SignatureSecret == "" {
+			endpoint.SignatureSecret = nil
+		} else {
+			endpoint.SignatureSecret = req.SignatureSecret
+		}
+	}
+	if req.SignatureToleranceSeconds != nil {
+		if *req.SignatureToleranceSeconds < 1 || *req.SignatureToleranceSeconds > 86400 {
+			respondError(w, http.StatusBadRequest, "signature_tolerance_seconds must be between 1 and 86400")
+			return
+		}
+		endpoint.SignatureToleranceSeconds = *req.SignatureToleranceSeconds
+	}
+	if req.IdempotencyHeader != nil {
+		endpoint.IdempotencyHeader = strings.TrimSpace(*req.IdempotencyHeader)
+	}
+	if req.IdempotencyTTLSeconds != nil {
+		if *req.IdempotencyTTLSeconds < 60 || *req.IdempotencyTTLSeconds > 604800 {
+			respondError(w, http.StatusBadRequest, "idempotency_ttl_seconds must be between 60 and 604800")
+			return
+		}
+		endpoint.IdempotencyTTLSeconds = *req.IdempotencyTTLSeconds
+	}
+	if req.RateLimitRPM != nil {
+		if *req.RateLimitRPM < 1 || *req.RateLimitRPM > 100000 {
+			respondError(w, http.StatusBadRequest, "rate_limit_rpm must be between 1 and 100000")
+			return
+		}
+		endpoint.RateLimitRPM = *req.RateLimitRPM
+	}
+	if req.RetentionDays != nil {
+		if *req.RetentionDays < 1 || *req.RetentionDays > 365 {
+			respondError(w, http.StatusBadRequest, "retention_days must be between 1 and 365")
+			return
+		}
+		endpoint.RetentionDays = *req.RetentionDays
 	}
 
 	if err := h.store.Endpoints().Update(r.Context(), endpoint); err != nil {
@@ -365,6 +471,50 @@ func (h *EndpointHandler) ToggleActive(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, updated)
 }
 
+const (
+	defaultLogsPageLimit = 50
+	maxLogsPageLimit     = 100
+)
+
+type logsPagination struct {
+	Limit      int     `json:"limit"`
+	HasMore    bool    `json:"has_more"`
+	NextCursor *string `json:"next_cursor,omitempty"`
+}
+
+type listLogsResponse struct {
+	Data       []*models.WebhookLog `json:"data"`
+	Pagination logsPagination       `json:"pagination"`
+}
+
+func encodeLogCursor(receivedAt time.Time, id uuid.UUID) string {
+	raw := fmt.Sprintf("%s|%s", receivedAt.UTC().Format(time.RFC3339Nano), id.String())
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeLogCursor(encoded string) (*store.LogCursor, error) {
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, errors.New("invalid cursor encoding")
+	}
+	parts := strings.SplitN(string(decoded), "|", 2)
+	if len(parts) != 2 {
+		return nil, errors.New("invalid cursor format")
+	}
+	ts, err := time.Parse(time.RFC3339Nano, parts[0])
+	if err != nil {
+		return nil, errors.New("invalid cursor timestamp")
+	}
+	id, err := uuid.Parse(parts[1])
+	if err != nil {
+		return nil, errors.New("invalid cursor id")
+	}
+	return &store.LogCursor{
+		ReceivedAt: ts,
+		ID:         id,
+	}, nil
+}
+
 func (h *EndpointHandler) ListLogs(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.GetUserID(r.Context())
 	if !ok {
@@ -388,30 +538,86 @@ func (h *EndpointHandler) ListLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := 50
+	limit := defaultLogsPageLimit
 	if l := r.URL.Query().Get("limit"); l != "" {
-		if val, err := strconv.Atoi(l); err == nil && val > 0 {
-			limit = val
+		val, err := strconv.Atoi(l)
+		if err != nil || val <= 0 {
+			respondError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		if val > maxLogsPageLimit {
+			val = maxLogsPageLimit
+		}
+		limit = val
+	}
+
+	cursorStr := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	offsetStr := strings.TrimSpace(r.URL.Query().Get("offset"))
+
+	// Support legacy offset pagination only when explicitly requested without a cursor
+	if cursorStr == "" && offsetStr != "" {
+		offset, err := strconv.Atoi(offsetStr)
+		if err != nil || offset < 0 {
+			respondError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+			return
+		}
+
+		logs, err := h.store.WebhookLogs().ListByEndpointID(r.Context(), endpointID, limit, offset)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to retrieve webhook logs")
+			return
+		}
+		if logs == nil {
+			logs = []*models.WebhookLog{}
+		}
+
+		respondJSON(w, http.StatusOK, listLogsResponse{
+			Data: logs,
+			Pagination: logsPagination{
+				Limit:   limit,
+				HasMore: len(logs) == limit,
+			},
+		})
+		return
+	}
+
+	var cursor *store.LogCursor
+	if cursorStr != "" {
+		cursor, err = decodeLogCursor(cursorStr)
+		if err != nil {
+			respondError(w, http.StatusBadRequest, "invalid cursor parameter")
+			return
 		}
 	}
 
-	offset := 0
-	if o := r.URL.Query().Get("offset"); o != "" {
-		if val, err := strconv.Atoi(o); err == nil && val >= 0 {
-			offset = val
-		}
-	}
-
-	logs, err := h.store.WebhookLogs().ListByEndpointID(r.Context(), endpointID, limit, offset)
+	// Fetch limit+1 rows to determine has_more without a separate COUNT(*) query
+	logs, err := h.store.WebhookLogs().ListByEndpointIDCursor(r.Context(), endpointID, limit+1, cursor)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to retrieve webhook logs")
 		return
+	}
+
+	hasMore := false
+	var nextCursor *string
+	if len(logs) > limit {
+		hasMore = true
+		logs = logs[:limit]
+		last := logs[len(logs)-1]
+		encoded := encodeLogCursor(last.ReceivedAt, last.ID)
+		nextCursor = &encoded
 	}
 	if logs == nil {
 		logs = []*models.WebhookLog{}
 	}
 
-	respondJSON(w, http.StatusOK, logs)
+	respondJSON(w, http.StatusOK, listLogsResponse{
+		Data: logs,
+		Pagination: logsPagination{
+			Limit:      limit,
+			HasMore:    hasMore,
+			NextCursor: nextCursor,
+		},
+	})
 }
 
 func (h *EndpointHandler) GetLog(w http.ResponseWriter, r *http.Request) {
