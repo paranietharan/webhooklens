@@ -33,6 +33,7 @@ type UserStore interface {
 	SetVerified(ctx context.Context, userID uuid.UUID) error
 	CreateEmailVerification(ctx context.Context, ev *models.EmailVerification) error
 	GetEmailVerificationByToken(ctx context.Context, token string) (*models.EmailVerification, error)
+	ConsumeEmailVerification(ctx context.Context, token string) (*models.EmailVerification, error)
 	DeleteEmailVerification(ctx context.Context, token string) error
 	DeleteEmailVerificationsByUserID(ctx context.Context, userID uuid.UUID) error
 }

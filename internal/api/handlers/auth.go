@@ -189,7 +189,7 @@ func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ev, err := h.store.Users().GetEmailVerificationByToken(r.Context(), token)
+	ev, err := h.store.Users().ConsumeEmailVerification(r.Context(), token)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			respondError(w, http.StatusBadRequest, "invalid or expired verification token")
@@ -200,7 +200,6 @@ func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if time.Now().UTC().After(ev.ExpiresAt) {
-		_ = h.store.Users().DeleteEmailVerification(r.Context(), token)
 		respondError(w, http.StatusBadRequest, "verification token has expired")
 		return
 	}
@@ -209,8 +208,6 @@ func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to activate account")
 		return
 	}
-
-	_ = h.store.Users().DeleteEmailVerification(r.Context(), token)
 
 	user, err := h.store.Users().GetByID(r.Context(), ev.UserID)
 	if err != nil {

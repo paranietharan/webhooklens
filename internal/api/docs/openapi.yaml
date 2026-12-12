@@ -251,6 +251,8 @@ paths:
       responses:
         "200": { description: Returns JWT token and user object }
         "401": { description: Invalid credentials }
+        "403": { description: Email is not verified }
+        "429": { description: Per-IP authentication rate limit exceeded }
   /api/auth/me:
     get:
       tags: [Auth]
@@ -411,6 +413,10 @@ paths:
         - in: query
           name: cursor
           schema: { type: string }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0 }
+          description: Legacy offset pagination (ignored when cursor is provided)
       responses:
         "200": { description: Paginated webhook logs }
     delete:

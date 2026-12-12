@@ -35,6 +35,7 @@ func (s *stubCache) AllowRateLimit(context.Context, string, int, time.Duration) 
 func (s *stubCache) ClaimIdempotencyKey(context.Context, string, string, time.Duration) (bool, error) {
 	return true, nil
 }
+func (s *stubCache) ReleaseIdempotencyKey(context.Context, string, string) error { return nil }
 func (s *stubCache) PublishWebhookEvent(context.Context, string, *models.WebhookEvent) error {
 	s.published.Add(1)
 	return nil

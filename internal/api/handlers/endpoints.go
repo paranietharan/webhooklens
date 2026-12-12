@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -91,12 +92,46 @@ func (h *EndpointHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
 		respondError(w, http.StatusBadRequest, "name is required")
 		return
 	}
 	if !security.IsValidSignatureProvider(req.SignatureProvider) {
 		respondError(w, http.StatusBadRequest, "unsupported signature_provider (use none, custom, github, stripe, or shopify)")
+		return
+	}
+
+	sigProvider := strings.ToLower(strings.TrimSpace(req.SignatureProvider))
+	if sigProvider == "" {
+		sigProvider = models.SignatureProviderNone
+	}
+	sigTolerance := req.SignatureToleranceSeconds
+	if sigTolerance == 0 {
+		sigTolerance = 300
+	} else if sigTolerance < 1 || sigTolerance > 86400 {
+		respondError(w, http.StatusBadRequest, "signature_tolerance_seconds must be between 1 and 86400")
+		return
+	}
+	idempTTL := req.IdempotencyTTLSeconds
+	if idempTTL == 0 {
+		idempTTL = 86400
+	} else if idempTTL < 60 || idempTTL > 604800 {
+		respondError(w, http.StatusBadRequest, "idempotency_ttl_seconds must be between 60 and 604800")
+		return
+	}
+	rateLimit := req.RateLimitRPM
+	if rateLimit == 0 {
+		rateLimit = h.cfg.DefaultRateLimitRPM
+	} else if rateLimit < 1 || rateLimit > 100000 {
+		respondError(w, http.StatusBadRequest, "rate_limit_rpm must be between 1 and 100000")
+		return
+	}
+	retentionDays := req.RetentionDays
+	if retentionDays == 0 {
+		retentionDays = 30
+	} else if retentionDays < 1 || retentionDays > 365 {
+		respondError(w, http.StatusBadRequest, "retention_days must be between 1 and 365")
 		return
 	}
 
@@ -114,29 +149,6 @@ func (h *EndpointHandler) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		authToken = &token
-	}
-
-	sigProvider := strings.ToLower(strings.TrimSpace(req.SignatureProvider))
-	if sigProvider == "" {
-		sigProvider = models.SignatureProviderNone
-	}
-	sigTolerance := req.SignatureToleranceSeconds
-	if sigTolerance <= 0 {
-		sigTolerance = 300
-	}
-	idempTTL := req.IdempotencyTTLSeconds
-	if idempTTL <= 0 {
-		idempTTL = 86400
-	}
-	rateLimit := req.RateLimitRPM
-	if rateLimit <= 0 {
-		rateLimit = h.cfg.DefaultRateLimitRPM
-	}
-	retentionDays := req.RetentionDays
-	if retentionDays <= 0 {
-		retentionDays = 30
-	} else if retentionDays > 365 {
-		retentionDays = 365
 	}
 
 	endpoint := &models.Endpoint{
@@ -243,11 +255,12 @@ func (h *EndpointHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Name != nil {
-		if *req.Name == "" {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
 			respondError(w, http.StatusBadRequest, "name cannot be empty")
 			return
 		}
-		endpoint.Name = *req.Name
+		endpoint.Name = trimmed
 	}
 	if req.IsActive != nil {
 		endpoint.IsActive = *req.IsActive
@@ -324,6 +337,20 @@ func (h *EndpointHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	endpointID := chi.URLParam(r, "endpoint_id")
+	endpoint, err := h.store.Endpoints().GetByID(r.Context(), endpointID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			respondError(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		respondError(w, http.StatusInternalServerError, "failed to retrieve endpoint")
+		return
+	}
+	if endpoint.UserID != userID {
+		respondError(w, http.StatusForbidden, "access denied")
+		return
+	}
+
 	if err := h.store.Endpoints().Delete(r.Context(), endpointID, userID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			respondError(w, http.StatusNotFound, "endpoint not found")
@@ -456,8 +483,11 @@ func (h *EndpointHandler) ToggleActive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req toggleActiveRequest
-	if r.Body != nil && r.ContentLength > 0 {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			respondError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 	}
 
 	updated, err := h.store.Endpoints().ToggleActive(r.Context(), endpointID, userID, req.IsActive)
@@ -562,10 +592,16 @@ func (h *EndpointHandler) ListLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		logs, err := h.store.WebhookLogs().ListByEndpointID(r.Context(), endpointID, limit, offset)
+		// Fetch limit+1 rows so has_more is exact even on page-size multiples
+		logs, err := h.store.WebhookLogs().ListByEndpointID(r.Context(), endpointID, limit+1, offset)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to retrieve webhook logs")
 			return
+		}
+		hasMore := false
+		if len(logs) > limit {
+			hasMore = true
+			logs = logs[:limit]
 		}
 		if logs == nil {
 			logs = []*models.WebhookLog{}
@@ -575,7 +611,7 @@ func (h *EndpointHandler) ListLogs(w http.ResponseWriter, r *http.Request) {
 			Data: logs,
 			Pagination: logsPagination{
 				Limit:   limit,
-				HasMore: len(logs) == limit,
+				HasMore: hasMore,
 			},
 		})
 		return

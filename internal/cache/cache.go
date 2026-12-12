@@ -34,6 +34,7 @@ type Cache interface {
 	ConsumeStreamTicket(ctx context.Context, ticket string) (*StreamTicket, error)
 	AllowRateLimit(ctx context.Context, endpointID string, limit int, window time.Duration) (*RateLimitResult, error)
 	ClaimIdempotencyKey(ctx context.Context, endpointID, key string, ttl time.Duration) (bool, error)
+	ReleaseIdempotencyKey(ctx context.Context, endpointID, key string) error
 	PublishWebhookEvent(ctx context.Context, endpointID string, event *models.WebhookEvent) error
 	Subscribe(ctx context.Context, endpointID string) *redis.PubSub
 	Ping(ctx context.Context) error
@@ -189,6 +190,11 @@ func (r *RedisCache) ClaimIdempotencyKey(ctx context.Context, endpointID, key st
 		ttl = 24 * time.Hour
 	}
 	return r.client.SetNX(ctx, idempotencyKey(endpointID, key), "1", ttl).Result()
+}
+
+// ReleaseIdempotencyKey removes a claimed idempotency key (e.g. if DB persistence fails).
+func (r *RedisCache) ReleaseIdempotencyKey(ctx context.Context, endpointID, key string) error {
+	return r.client.Del(ctx, idempotencyKey(endpointID, key)).Err()
 }
 
 func (r *RedisCache) PublishWebhookEvent(ctx context.Context, endpointID string, event *models.WebhookEvent) error {

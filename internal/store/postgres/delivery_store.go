@@ -175,13 +175,14 @@ func (s *deliveryStore) ClaimDueDeliveries(ctx context.Context, batchSize int) (
 
 	query := `
 		WITH due AS (
-			SELECT id
-			FROM webhook_deliveries
-			WHERE status IN ('pending', 'retrying')
-			  AND next_attempt_at <= NOW()
-			ORDER BY next_attempt_at ASC
+			SELECT wd.id
+			FROM webhook_deliveries wd
+			JOIN forwarding_targets ft ON ft.id = wd.target_id AND ft.is_active = TRUE
+			WHERE wd.status IN ('pending', 'retrying')
+			  AND wd.next_attempt_at <= NOW()
+			ORDER BY wd.next_attempt_at ASC
 			LIMIT $1
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF wd SKIP LOCKED
 		),
 		claimed AS (
 			UPDATE webhook_deliveries wd
@@ -373,7 +374,7 @@ func (s *deliveryStore) ListAttemptsByDelivery(ctx context.Context, deliveryID u
 		SELECT id, delivery_id, attempt_number, status_code, latency_ms, response_body, error_message, created_at
 		FROM delivery_attempts
 		WHERE delivery_id = $1
-		ORDER BY attempt_number ASC;
+		ORDER BY created_at ASC, attempt_number ASC;
 	`
 	rows, err := s.db.QueryContext(ctx, query, deliveryID)
 	if err != nil {
@@ -397,16 +398,22 @@ func (s *deliveryStore) ListAttemptsByDelivery(ctx context.Context, deliveryID u
 
 func (s *deliveryStore) RetryDeadLetter(ctx context.Context, deliveryID uuid.UUID, endpointID string) (*models.WebhookDelivery, error) {
 	query := `
-		UPDATE webhook_deliveries
+		UPDATE webhook_deliveries wd
 		SET status = 'pending',
+		    target_url = ft.target_url,
+		    max_attempts = ft.max_retries,
 		    attempt_count = 0,
 		    next_attempt_at = NOW(),
 		    last_error = NULL,
 		    updated_at = NOW()
-		WHERE id = $1 AND endpoint_id = $2 AND status = 'dead_letter'
-		RETURNING id, webhook_log_id, endpoint_id, target_id, target_url, status,
-		          attempt_count, max_attempts, next_attempt_at, last_status_code, last_error,
-		          trace_id, created_at, updated_at;
+		FROM forwarding_targets ft
+		WHERE wd.target_id = ft.id
+		  AND wd.id = $1
+		  AND wd.endpoint_id = $2
+		  AND wd.status = 'dead_letter'
+		RETURNING wd.id, wd.webhook_log_id, wd.endpoint_id, wd.target_id, wd.target_url, wd.status,
+		          wd.attempt_count, wd.max_attempts, wd.next_attempt_at, wd.last_status_code, wd.last_error,
+		          wd.trace_id, wd.created_at, wd.updated_at;
 	`
 	var d models.WebhookDelivery
 	err := s.db.QueryRowContext(ctx, query, deliveryID, endpointID).Scan(

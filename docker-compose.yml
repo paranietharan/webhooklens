@@ -74,6 +74,11 @@ services:
       JWT_SECRET: ${JWT_SECRET:-webhooklens-dev-only-jwt-signing-key-not-for-prod!}
       JWT_EXPIRATION_HOURS: ${JWT_EXPIRATION_HOURS:-24}
       STREAM_TICKET_TTL_SECONDS: ${STREAM_TICKET_TTL_SECONDS:-30}
+      AUTH_RATE_LIMIT_RPM: ${AUTH_RATE_LIMIT_RPM:-20}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ENABLE_SWAGGER: ${ENABLE_SWAGGER:-true}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      REDACT_HEADERS: ${REDACT_HEADERS:-}
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
       SMTP_FROM: ${SMTP_FROM:-noreply@webhooklens.local}

@@ -2,10 +2,13 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -142,16 +145,26 @@ func (h *IngestionHandler) Ingest(w http.ResponseWriter, r *http.Request) {
 	// Deduplicate via configurable idempotency header backed by Redis
 	var idempotencyKey *string
 	isDuplicate := false
+	claimedIdempotency := false
 	if headerName := strings.TrimSpace(epConfig.IdempotencyHeader); headerName != "" {
 		if rawKey := strings.TrimSpace(r.Header.Get(headerName)); rawKey != "" {
+			// Normalize oversized keys (>255 chars) via SHA-256 to fit VARCHAR(255) deterministically
+			if len(rawKey) > 255 {
+				sum := sha256.Sum256([]byte(rawKey))
+				rawKey = "sha256:" + hex.EncodeToString(sum[:])
+			}
 			idempotencyKey = &rawKey
 			ttl := time.Duration(epConfig.IdempotencyTTLSeconds) * time.Second
 			if ttl <= 0 {
 				ttl = 24 * time.Hour
 			}
 			claimed, err := h.cache.ClaimIdempotencyKey(r.Context(), endpointID, rawKey, ttl)
-			if err == nil && !claimed {
-				isDuplicate = true
+			if err == nil {
+				if claimed {
+					claimedIdempotency = true
+				} else {
+					isDuplicate = true
+				}
 			}
 		}
 	}
@@ -160,6 +173,9 @@ func (h *IngestionHandler) Ingest(w http.ResponseWriter, r *http.Request) {
 	headersJSON, _ := json.Marshal(extractHeaders(r.Header, h.cfg.SensitiveHeaders))
 	queryParamsJSON, _ := json.Marshal(extractQueryParams(r.URL.Query()))
 	clientIP := middleware.ExtractClientIP(r, h.cfg.TrustProxy)
+	if len(clientIP) > 45 {
+		clientIP = clientIP[:45]
+	}
 	logID := uuid.New()
 	traceID := observability.TraceIDFromContext(r.Context())
 
@@ -181,6 +197,15 @@ func (h *IngestionHandler) Ingest(w http.ResponseWriter, r *http.Request) {
 	// Atomically persist webhook log and enqueue outbound delivery outbox rows in PostgreSQL
 	deliveriesQueued, err := h.store.WebhookLogs().CreateWithOutbox(r.Context(), webhookLog)
 	if err != nil {
+		if claimedIdempotency && idempotencyKey != nil {
+			_ = h.cache.ReleaseIdempotencyKey(r.Context(), endpointID, *idempotencyKey)
+		}
+		slog.Error("webhook_persist_failed",
+			"endpoint_id", endpointID,
+			"log_id", logID,
+			"trace_id", traceID,
+			"error", err,
+		)
 		h.recordIngest("error", start)
 		respondError(w, http.StatusServiceUnavailable, "unable to persist webhook")
 		return

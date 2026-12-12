@@ -110,7 +110,7 @@ func (s *webhookLogStore) CreateWithOutbox(ctx context.Context, log *models.Webh
 				webhook_log_id, endpoint_id, target_id, target_url,
 				status, attempt_count, max_attempts, next_attempt_at, trace_id
 			)
-			SELECT $1, $2, id, target_url, 'pending', 0, max_retries, NOW(), $3
+			SELECT $1, endpoint_id, id, target_url, 'pending', 0, max_retries, NOW(), $3
 			FROM forwarding_targets
 			WHERE endpoint_id = $2 AND is_active = TRUE;
 		`
@@ -161,8 +161,8 @@ func (s *webhookLogStore) GetByID(ctx context.Context, id uuid.UUID, endpointID 
 func (s *webhookLogStore) ListByEndpointID(ctx context.Context, endpointID string, limit, offset int) ([]*models.WebhookLog, error) {
 	if limit <= 0 {
 		limit = 50
-	} else if limit > 100 {
-		limit = 100
+	} else if limit > 101 {
+		limit = 101
 	}
 	if offset < 0 {
 		offset = 0
