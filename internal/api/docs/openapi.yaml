@@ -1,0 +1,595 @@
+openapi: 3.0.3
+info:
+  title: WebHookLens API
+  version: 2.0.0
+  description: >
+    Real-time webhook gateway, inspector, and replay backend built with Go (chi/v5),
+    PostgreSQL (pgx/v5), and Redis. Supports HMAC signature verification, idempotent
+    deduplication, sliding-window rate limiting, transactional outbox forwarding with
+    exponential backoff & DLQ, SSRF-protected replay, and Server-Sent Events (SSE).
+servers:
+  - url: http://localhost:8080
+    description: Local / Docker Compose server
+tags:
+  - name: System
+    description: Health probes and Prometheus metrics
+  - name: Auth
+    description: User registration, email verification, and JWT authentication
+  - name: Ingestion
+    description: Public webhook capture endpoint
+  - name: Endpoints
+    description: Manage webhook endpoints and security settings
+  - name: Logs & Replay
+    description: Inspect captured webhooks and replay payloads
+  - name: Stream
+    description: Real-time Server-Sent Events (SSE) streaming
+  - name: Forwarding & DLQ
+    description: Manage forwarding targets, delivery attempts, and dead-letter retries
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+    RegisterRequest:
+      type: object
+      required: [first_name, last_name, email, password]
+      properties:
+        first_name: { type: string, example: "Paranietharan" }
+        last_name: { type: string, example: "Palasuntharam" }
+        email: { type: string, format: email, example: "dev@webhooklens.local" }
+        password: { type: string, format: password, minLength: 8, example: "StrongPass123!" }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: "dev@webhooklens.local" }
+        password: { type: string, format: password, example: "StrongPass123!" }
+    ResendVerificationRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email, example: "dev@webhooklens.local" }
+    CreateEndpointRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, example: "Stripe Payments" }
+        require_auth: { type: boolean, default: false }
+        signature_provider:
+          type: string
+          enum: [none, custom, github, stripe, shopify]
+          default: none
+        signature_header: { type: string, example: "X-Webhook-Signature" }
+        signature_secret: { type: string, nullable: true, example: "whsec_secret_key" }
+        signature_tolerance_seconds: { type: integer, default: 300 }
+        idempotency_header: { type: string, example: "Idempotency-Key" }
+        idempotency_ttl_seconds: { type: integer, default: 86400 }
+        rate_limit_rpm: { type: integer, default: 120 }
+        retention_days: { type: integer, default: 30 }
+    UpdateEndpointRequest:
+      type: object
+      properties:
+        name: { type: string }
+        is_active: { type: boolean }
+        signature_provider: { type: string, enum: [none, custom, github, stripe, shopify] }
+        signature_header: { type: string }
+        signature_secret: { type: string }
+        signature_tolerance_seconds: { type: integer }
+        idempotency_header: { type: string }
+        idempotency_ttl_seconds: { type: integer }
+        rate_limit_rpm: { type: integer }
+        retention_days: { type: integer }
+    ToggleAuthRequest:
+      type: object
+      required: [require_auth]
+      properties:
+        require_auth: { type: boolean }
+    ToggleActiveRequest:
+      type: object
+      properties:
+        is_active: { type: boolean }
+    ReplayRequest:
+      type: object
+      required: [target_url]
+      properties:
+        target_url: { type: string, format: uri, example: "https://httpbin.org/post" }
+        timeout_seconds: { type: integer, minimum: 1, maximum: 30, default: 10 }
+        custom_headers:
+          type: object
+          additionalProperties: { type: string }
+    BulkReplayRequest:
+      type: object
+      required: [target_url]
+      properties:
+        target_url: { type: string, format: uri, example: "https://httpbin.org/post" }
+        log_ids:
+          type: array
+          items: { type: string, format: uuid }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        method: { type: string, example: "POST" }
+        limit: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        timeout_seconds: { type: integer, minimum: 1, maximum: 30, default: 10 }
+        custom_headers:
+          type: object
+          additionalProperties: { type: string }
+    CreateTargetRequest:
+      type: object
+      required: [name, target_url]
+      properties:
+        name: { type: string, example: "Order Service" }
+        target_url: { type: string, format: uri, example: "https://httpbin.org/post" }
+        is_active: { type: boolean, default: true }
+        timeout_seconds: { type: integer, minimum: 1, maximum: 60, default: 10 }
+        max_retries: { type: integer, minimum: 1, maximum: 10, default: 5 }
+        custom_headers:
+          type: object
+          additionalProperties: { type: string }
+    UpdateTargetRequest:
+      type: object
+      properties:
+        name: { type: string }
+        target_url: { type: string, format: uri }
+        is_active: { type: boolean }
+        timeout_seconds: { type: integer, minimum: 1, maximum: 60 }
+        max_retries: { type: integer, minimum: 1, maximum: 10 }
+        custom_headers:
+          type: object
+          additionalProperties: { type: string }
+paths:
+  /livez:
+    get:
+      tags: [System]
+      summary: Liveness probe
+      responses:
+        "200": { description: Process is alive }
+  /readyz:
+    get:
+      tags: [System]
+      summary: Readiness probe (PostgreSQL + Redis)
+      responses:
+        "200": { description: Dependencies healthy }
+        "503": { description: Dependency degraded }
+  /healthz:
+    get:
+      tags: [System]
+      summary: Health check (alias for /readyz)
+      responses:
+        "200": { description: Healthy }
+        "503": { description: Degraded }
+  /metrics:
+    get:
+      tags: [System]
+      summary: Prometheus metrics exposition
+      responses:
+        "200": { description: Prometheus text exposition format }
+
+  /w/{endpoint_id}:
+    post:
+      tags: [Ingestion]
+      summary: Ingest an incoming webhook (accepts any HTTP method)
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string }
+        - in: header
+          name: X-Hub-Signature-256
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              example: { "event": "order.paid", "order_id": "ord_123", "amount": 4200 }
+      responses:
+        "202": { description: Webhook persisted durably and queued for outbox delivery }
+        "401": { description: Missing or invalid endpoint Bearer token }
+        "404": { description: Endpoint not found or inactive }
+        "413": { description: Payload exceeds MAX_REQUEST_BODY_MB }
+        "429": { description: Per-endpoint sliding-window rate limit exceeded }
+
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new user account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201": { description: User registered; verification email sent (check Mailpit) }
+        "400": { description: Validation error }
+        "409": { description: Email already registered }
+  /api/auth/verify-email:
+    get:
+      tags: [Auth]
+      summary: Verify user email address using token
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Email verified }
+        "400": { description: Invalid or expired token }
+  /api/auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Resend email verification link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResendVerificationRequest" }
+      responses:
+        "200": { description: Verification email resent }
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate and receive a JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200": { description: Returns JWT token and user object }
+        "401": { description: Invalid credentials }
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current authenticated user profile
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Current user profile }
+        "401": { description: Unauthorized }
+
+  /api/endpoints:
+    get:
+      tags: [Endpoints]
+      summary: List all endpoints for the authenticated user
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: List of endpoints }
+    post:
+      tags: [Endpoints]
+      summary: Create a new webhook endpoint
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateEndpointRequest" }
+      responses:
+        "201": { description: Endpoint created }
+  /api/endpoints/{endpoint_id}:
+    get:
+      tags: [Endpoints]
+      summary: Get endpoint details
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Endpoint details }
+        "404": { description: Not found }
+    patch:
+      tags: [Endpoints]
+      summary: Update endpoint configuration
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateEndpointRequest" }
+      responses:
+        "200": { description: Updated endpoint }
+    delete:
+      tags: [Endpoints]
+      summary: Delete an endpoint and evict cache
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Endpoint deleted }
+  /api/endpoints/{endpoint_id}/toggle-active:
+    post:
+      tags: [Endpoints]
+      summary: Enable or pause webhook capture
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ToggleActiveRequest" }
+      responses:
+        "200": { description: Updated endpoint }
+  /api/endpoints/{endpoint_id}/toggle-auth:
+    post:
+      tags: [Endpoints]
+      summary: Enable or disable Bearer token requirement on /w/{endpoint_id}
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ToggleAuthRequest" }
+      responses:
+        "200": { description: Updated endpoint }
+  /api/endpoints/{endpoint_id}/regenerate-token:
+    post:
+      tags: [Endpoints]
+      summary: Rotate endpoint ingestion secret token
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Endpoint with rotated token }
+
+  /api/endpoints/{endpoint_id}/stream-ticket:
+    post:
+      tags: [Stream]
+      summary: Issue a short-lived single-use SSE stream ticket
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      responses:
+        "201": { description: Single-use SSE ticket }
+  /api/endpoints/{endpoint_id}/stream:
+    get:
+      tags: [Stream]
+      summary: Subscribe to live webhook events over Server-Sent Events (SSE)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: ticket
+          required: false
+          schema: { type: string }
+          description: Single-use ticket from /stream-ticket (alternative to Authorization header)
+      responses:
+        "200": { description: text/event-stream }
+
+  /api/endpoints/{endpoint_id}/logs:
+    get:
+      tags: [Logs & Replay]
+      summary: List captured webhook logs (keyset cursor pagination)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - in: query
+          name: cursor
+          schema: { type: string }
+      responses:
+        "200": { description: Paginated webhook logs }
+    delete:
+      tags: [Logs & Replay]
+      summary: Clear all captured logs for an endpoint
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Logs cleared }
+  /api/endpoints/{endpoint_id}/logs/{log_id}:
+    get:
+      tags: [Logs & Replay]
+      summary: Inspect full headers, query params, and body of a captured webhook
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: log_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Captured webhook log }
+  /api/endpoints/{endpoint_id}/logs/{log_id}/replay:
+    post:
+      tags: [Logs & Replay]
+      summary: Replay a captured webhook to an SSRF-validated target URL
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: log_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReplayRequest" }
+      responses:
+        "200": { description: Downstream response status, headers, body snippet, and latency }
+  /api/endpoints/{endpoint_id}/logs/replay-bulk:
+    post:
+      tags: [Logs & Replay]
+      summary: Replay multiple captured webhooks concurrently
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BulkReplayRequest" }
+      responses:
+        "200": { description: Bulk replay summary and per-log results }
+
+  /api/endpoints/{endpoint_id}/targets:
+    get:
+      tags: [Forwarding & DLQ]
+      summary: List forwarding targets for an endpoint
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: List of forwarding targets }
+    post:
+      tags: [Forwarding & DLQ]
+      summary: Create an SSRF-validated forwarding target
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTargetRequest" }
+      responses:
+        "201": { description: Forwarding target created }
+  /api/endpoints/{endpoint_id}/targets/{target_id}:
+    patch:
+      tags: [Forwarding & DLQ]
+      summary: Update a forwarding target
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: target_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateTargetRequest" }
+      responses:
+        "200": { description: Updated forwarding target }
+    delete:
+      tags: [Forwarding & DLQ]
+      summary: Delete a forwarding target
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: target_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Forwarding target deleted }
+  /api/endpoints/{endpoint_id}/deliveries:
+    get:
+      tags: [Forwarding & DLQ]
+      summary: List outbound deliveries (filterable by status including dead_letter)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: status
+          schema: { type: string, enum: [pending, processing, delivered, retrying, dead_letter] }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200": { description: Outbound deliveries }
+  /api/endpoints/{endpoint_id}/deliveries/{delivery_id}/attempts:
+    get:
+      tags: [Forwarding & DLQ]
+      summary: List attempt history for a delivery
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: delivery_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Delivery attempts }
+  /api/endpoints/{endpoint_id}/deliveries/{delivery_id}/retry:
+    post:
+      tags: [Forwarding & DLQ]
+      summary: Requeue a dead-letter delivery back to pending
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: endpoint_id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: delivery_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Delivery requeued }

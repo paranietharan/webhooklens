@@ -6,14 +6,10 @@
 .env
 .env.example
 bin/
-deploy/
 docs/
 scripts/
 skills/
-web/
 README.md
-todo.md
-openapi.yaml
 Makefile
 docker-compose.yml
 *.out

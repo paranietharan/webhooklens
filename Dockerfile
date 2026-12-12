@@ -13,17 +13,19 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/server cmd/server/main.go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/server ./cmd/server \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/migrate ./cmd/migration
 
 # Run stage
 FROM alpine:3.24
 
 WORKDIR /app
 
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk add --no-cache ca-certificates tzdata wget \
     && adduser -D -u 10001 appuser
 
 COPY --from=builder /app/server /app/server
+COPY --from=builder /app/migrate /app/migrate
 COPY --from=builder /app/migrations /app/migrations
 
 RUN chown -R 10001:10001 /app

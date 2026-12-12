@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"webhooklens/internal/api/docs"
 	"webhooklens/internal/api/handlers"
 	"webhooklens/internal/api/middleware"
 	"webhooklens/internal/cache"
@@ -82,8 +83,11 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	// Real-time SSE Stream Route (exempt from 60s request timeout middleware)
 	r.Get("/api/endpoints/{endpoint_id}/stream", streamHandler.Stream)
 
-	// Prometheus metrics endpoint
+	// Prometheus metrics & OpenAPI / Swagger UI endpoints
 	r.Get("/metrics", metrics.Handler())
+	r.Get("/openapi.yaml", docs.SpecHandler)
+	r.Get("/swagger", docs.SwaggerUIHandler)
+	r.Get("/swagger/", docs.SwaggerUIHandler)
 
 	// Standard request/response routes with 60s timeout protection
 	r.Group(func(standard chi.Router) {
