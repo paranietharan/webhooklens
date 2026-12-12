@@ -15,6 +15,7 @@ type PostgresStore struct {
 	users       store.UserStore
 	endpoints   store.EndpointStore
 	webhookLogs store.WebhookLogStore
+	deliveries  store.DeliveryStore
 }
 
 func New(ctx context.Context, databaseURL string) (*PostgresStore, error) {
@@ -42,6 +43,7 @@ func New(ctx context.Context, databaseURL string) (*PostgresStore, error) {
 	ps.users = NewUserStore(db)
 	ps.endpoints = NewEndpointStore(db)
 	ps.webhookLogs = NewWebhookLogStore(db)
+	ps.deliveries = NewDeliveryStore(db)
 
 	return ps, nil
 }
@@ -56,6 +58,10 @@ func (s *PostgresStore) Endpoints() store.EndpointStore {
 
 func (s *PostgresStore) WebhookLogs() store.WebhookLogStore {
 	return s.webhookLogs
+}
+
+func (s *PostgresStore) Deliveries() store.DeliveryStore {
+	return s.deliveries
 }
 
 func (s *PostgresStore) Ping(ctx context.Context) error {

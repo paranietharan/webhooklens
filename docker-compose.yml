@@ -3,8 +3,6 @@ services:
     image: postgres:16-alpine
     container_name: webhooklens-postgres
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-webhooklens}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-webhooklens_secret}
@@ -23,8 +21,6 @@ services:
     image: redis:7-alpine
     container_name: webhooklens-redis
     restart: unless-stopped
-    env_file:
-      - .env
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
@@ -46,6 +42,68 @@ services:
     environment:
       MP_SMTP_AUTH_ACCEPT_ANY: 1
       MP_SMTP_AUTH_ALLOW_INSECURE: 1
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: webhooklens-migrate
+    entrypoint: ["/app/migrate", "up"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-webhooklens}:${POSTGRES_PASSWORD:-webhooklens_secret}@postgres:5432/${POSTGRES_DB:-webhooklens}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: webhooklens-api
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "8080"
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      DATABASE_URL: postgres://${POSTGRES_USER:-webhooklens}:${POSTGRES_PASSWORD:-webhooklens_secret}@postgres:5432/${POSTGRES_DB:-webhooklens}?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8080}
+      JWT_SECRET: ${JWT_SECRET:-webhooklens-dev-only-jwt-signing-key-not-for-prod!}
+      JWT_EXPIRATION_HOURS: ${JWT_EXPIRATION_HOURS:-24}
+      STREAM_TICKET_TTL_SECONDS: ${STREAM_TICKET_TTL_SECONDS:-30}
+      AUTH_RATE_LIMIT_RPM: ${AUTH_RATE_LIMIT_RPM:-20}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ENABLE_SWAGGER: ${ENABLE_SWAGGER:-true}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      REDACT_HEADERS: ${REDACT_HEADERS:-}
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_FROM: ${SMTP_FROM:-noreply@webhooklens.local}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8080}
+      DEFAULT_ENDPOINT_RATE_LIMIT_RPM: ${DEFAULT_ENDPOINT_RATE_LIMIT_RPM:-120}
+      WORKER_POOL_SIZE: ${WORKER_POOL_SIZE:-10}
+      WORKER_BUFFER_SIZE: ${WORKER_BUFFER_SIZE:-5000}
+      FORWARDER_POLL_INTERVAL_MS: ${FORWARDER_POLL_INTERVAL_MS:-1000}
+      FORWARDER_BATCH_SIZE: ${FORWARDER_BATCH_SIZE:-20}
+      FORWARDER_CONCURRENCY: ${FORWARDER_CONCURRENCY:-8}
+      RETENTION_CLEANUP_INTERVAL_MINUTES: ${RETENTION_CLEANUP_INTERVAL_MINUTES:-60}
+      MAX_REQUEST_BODY_MB: ${MAX_REQUEST_BODY_MB:-5}
+      ENDPOINT_CACHE_TTL_MINUTES: ${ENDPOINT_CACHE_TTL_MINUTES:-5}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   postgres_data:

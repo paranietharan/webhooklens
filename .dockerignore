@@ -1,0 +1,16 @@
+.git
+.gitignore
+.github
+.idea
+.vscode
+.env
+.env.example
+bin/
+docs/
+scripts/
+skills/
+README.md
+Makefile
+docker-compose.yml
+*.out
+*.test

@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,73 +14,99 @@ import (
 	"webhooklens/internal/cache"
 	"webhooklens/internal/config"
 	"webhooklens/internal/mailer"
+	"webhooklens/internal/observability"
 	"webhooklens/internal/store/postgres"
 	"webhooklens/internal/worker"
 )
 
 func main() {
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Error("invalid_configuration", "error", err)
+		os.Exit(1)
+	}
+
+	logger := observability.NewLogger(cfg.LogFormat)
+	slog.SetDefault(logger)
+	metrics := observability.NewMetrics()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("[server] initializing WebHookLens API on port %s", cfg.Port)
+	logger.Info("server_initializing", "port", cfg.Port, "env", cfg.AppEnv)
 
 	// Initialize PostgreSQL store
 	pgStore, err := postgres.New(ctx, cfg.DatabaseURL)
 	if err != nil {
-		log.Fatalf("[server] fatal: failed to initialize database: %v", err)
+		logger.Error("postgres_init_failed", "error", err)
+		os.Exit(1)
 	}
 	defer pgStore.Close()
-	log.Println("[server] connected to PostgreSQL")
+	logger.Info("postgres_connected")
 
 	// Initialize Redis cache and pub/sub
 	redisCache, err := cache.NewRedisCache(ctx, cfg.RedisURL)
 	if err != nil {
-		log.Fatalf("[server] fatal: failed to initialize redis: %v", err)
+		logger.Error("redis_init_failed", "error", err)
+		os.Exit(1)
 	}
 	defer redisCache.Close()
-	log.Println("[server] connected to Redis")
+	logger.Info("redis_connected")
 
 	// Initialize mailer service
 	mailService := mailer.New(cfg)
 
-	// Initialize and start the ingestion worker pool
-	workerPool := worker.NewPool(pgStore, redisCache, cfg.WorkerPoolSize, cfg.WorkerBufferSize)
+	// Start async Redis Pub/Sub broadcaster pool
+	workerPool := worker.NewPool(redisCache, cfg.WorkerPoolSize, cfg.WorkerBufferSize, logger, metrics)
 	workerPool.Start()
+
+	// Start PostgreSQL transactional outbox forwarder (FOR UPDATE SKIP LOCKED)
+	forwarder := worker.NewForwarder(pgStore, worker.ForwarderConfig{
+		PollInterval: cfg.ForwarderPollInterval,
+		BatchSize:    cfg.ForwarderBatchSize,
+		Concurrency:  cfg.ForwarderConcurrency,
+	}, logger, metrics)
+	forwarder.Start(ctx)
+
+	// Start periodic log retention cleanup worker
+	retentionCleaner := worker.NewRetentionCleaner(pgStore, cfg.RetentionInterval, 1000, logger, metrics)
+	retentionCleaner.Start(ctx)
 
 	// Initialize HTTP router
 	router := api.NewRouter(api.RouterDependencies{
-		Store:      pgStore,
-		Cache:      redisCache,
-		WorkerPool: workerPool,
-		Config:     cfg,
-		Mailer:     mailService,
+		Store:       pgStore,
+		Cache:       redisCache,
+		WorkerPool:  workerPool,
+		Config:      cfg,
+		Mailer:      mailService,
+		ShutdownCtx: ctx,
+		Logger:      logger,
+		Metrics:     metrics,
 	})
 
 	srv := &http.Server{
-		Addr:         ":" + cfg.Port,
-		Handler:      router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:              ":" + cfg.Port,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
-	// Start HTTP server in a separate goroutine
 	serverErrCh := make(chan error, 1)
 	go func() {
-		log.Printf("[server] WebHookLens API listening at http://localhost:%s", cfg.Port)
+		logger.Info("server_listening", "addr", "http://localhost:"+cfg.Port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErrCh <- err
 		}
 	}()
 
-	// Wait for termination signal or server error
 	select {
 	case <-ctx.Done():
-		log.Println("[server] shutdown signal received, initiating graceful termination...")
+		logger.Info("shutdown_signal_received")
 	case err := <-serverErrCh:
-		log.Fatalf("[server] HTTP server crashed: %v", err)
+		logger.Error("http_server_crashed", "error", err)
+		os.Exit(1)
 	}
 
 	// Graceful shutdown sequence
@@ -88,14 +114,17 @@ func main() {
 	defer cancelShutdown()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("[server] error shutting down HTTP server: %v", err)
+		logger.Error("http_server_shutdown_failed", "error", err)
 	} else {
-		log.Println("[server] HTTP server shut down successfully")
+		logger.Info("http_server_stopped")
 	}
 
 	if err := workerPool.Stop(shutdownCtx); err != nil {
-		log.Printf("[server] error draining worker pool: %v", err)
+		logger.Warn("publish_pool_shutdown_error", "error", err)
 	}
 
-	log.Println("[server] WebHookLens API terminated cleanly")
+	forwarder.Wait()
+	retentionCleaner.Wait()
+
+	logger.Info("server_terminated_cleanly")
 }

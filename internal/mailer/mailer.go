@@ -1,8 +1,12 @@
 package mailer
 
 import (
+	"errors"
 	"fmt"
+	"html"
+	"net/mail"
 	"net/smtp"
+	"net/url"
 	"strings"
 
 	"webhooklens/internal/config"
@@ -20,15 +24,32 @@ func New(cfg *config.Config) *SMTPMailer {
 	return &SMTPMailer{cfg: cfg}
 }
 
+func containsCRLF(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
 func (m *SMTPMailer) SendVerificationEmail(toEmail, firstName, token string) error {
+	if containsCRLF(toEmail) || containsCRLF(firstName) || containsCRLF(m.cfg.SMTPFrom) || containsCRLF(token) {
+		return errors.New("invalid characters in email fields")
+	}
+
+	parsedAddr, err := mail.ParseAddress(strings.TrimSpace(toEmail))
+	if err != nil || parsedAddr.Address == "" {
+		return errors.New("invalid recipient email address")
+	}
+	cleanEmail := parsedAddr.Address
+
 	addr := fmt.Sprintf("%s:%d", m.cfg.SMTPHost, m.cfg.SMTPPort)
-	verifyURL := fmt.Sprintf("%s/api/auth/verify-email?token=%s", m.cfg.AppBaseURL, token)
+	verifyURL := fmt.Sprintf("%s/api/auth/verify-email?token=%s", strings.TrimRight(m.cfg.AppBaseURL, "/"), url.QueryEscape(token))
 
 	subject := "Verify your WebHookLens account"
 	recipientName := strings.TrimSpace(firstName)
 	if recipientName == "" {
 		recipientName = "Developer"
 	}
+
+	escapedName := html.EscapeString(recipientName)
+	escapedURL := html.EscapeString(verifyURL)
 
 	body := fmt.Sprintf(
 		"From: WebHookLens <%s>\r\n"+
@@ -47,12 +68,12 @@ func (m *SMTPMailer) SendVerificationEmail(toEmail, firstName, token string) err
 			"<p>Best regards,<br>The WebHookLens Team</p>"+
 			"</body></html>\r\n",
 		m.cfg.SMTPFrom,
-		toEmail,
+		cleanEmail,
 		subject,
-		recipientName,
-		verifyURL,
-		verifyURL,
+		escapedName,
+		escapedURL,
+		escapedURL,
 	)
 
-	return smtp.SendMail(addr, nil, m.cfg.SMTPFrom, []string{toEmail}, []byte(body))
+	return smtp.SendMail(addr, nil, m.cfg.SMTPFrom, []string{cleanEmail}, []byte(body))
 }

@@ -17,13 +17,11 @@ import (
 )
 
 func main() {
-	cfg := config.Load()
-
 	dirFlag := flag.String("path", "", "path to migrations directory")
 	dbFlag := flag.String("database", "", "database connection URL")
 	flag.Parse()
 
-	dbURL := cfg.DatabaseURL
+	dbURL := config.LoadDatabaseURL()
 	if *dbFlag != "" {
 		dbURL = *dbFlag
 	}

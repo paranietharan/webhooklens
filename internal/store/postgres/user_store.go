@@ -136,6 +136,24 @@ func (s *userStore) GetEmailVerificationByToken(ctx context.Context, token strin
 	return &ev, nil
 }
 
+func (s *userStore) ConsumeEmailVerification(ctx context.Context, token string) (*models.EmailVerification, error) {
+	query := `
+		DELETE FROM email_verifications
+		WHERE token = $1
+		RETURNING id, user_id, token, expires_at, created_at;
+	`
+	var ev models.EmailVerification
+	err := s.db.QueryRowContext(ctx, query, token).
+		Scan(&ev.ID, &ev.UserID, &ev.Token, &ev.ExpiresAt, &ev.CreatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &ev, nil
+}
+
 func (s *userStore) DeleteEmailVerification(ctx context.Context, token string) error {
 	query := `DELETE FROM email_verifications WHERE token = $1;`
 	_, err := s.db.ExecContext(ctx, query, token)
