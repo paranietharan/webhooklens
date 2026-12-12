@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /app/seed ./cmd/seed
 
 # Run stage
-FROM alpine:3.24
+FROM alpine:3.25
 
 WORKDIR /app
 
